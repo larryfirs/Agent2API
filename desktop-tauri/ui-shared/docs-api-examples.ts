@@ -28,8 +28,9 @@ export function apiExampleCode(origin: string) {
   return {
     setup: `export GATEWAY_URL="${base}"
 export GATEWAY_KEY="YOUR_GATEWAY_KEY"
-export CHAT_MODEL_ID="CHAT_MODEL_ID"
-export IMAGE_MODEL_ID="IMAGE_MODEL_ID"`,
+# 模型必须是三段限定名：提供商/账号名/模型（从 GET /v1/models 的 data[].id 复制）
+export CHAT_MODEL_ID="PROVIDER/ACCOUNT/MODEL"
+export IMAGE_MODEL_ID="PROVIDER/ACCOUNT/IMAGE_MODEL"`,
     models: `curl "${base}/v1/models" \\
   -H "Authorization: Bearer YOUR_GATEWAY_KEY"`,
     health: `curl "${base}/health"`,

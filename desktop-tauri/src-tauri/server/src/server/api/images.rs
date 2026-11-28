@@ -323,11 +323,20 @@ pub async fn generations(
         pipeline::record_early_failure(&state, started_at, "", "", "images_generations", &source, &error);
         return error.payload_response();
     }
-    let payload = match serde_json::from_slice::<Value>(&body) {
+    let mut payload = match serde_json::from_slice::<Value>(&body) {
         Ok(payload) => payload,
         Err(_) => {
             let error = GatewayError::bad_request("请求体必须是有效 JSON 对象");
             pipeline::record_early_failure(&state, started_at, "", "", "images_generations", &source, &error);
+            return error.payload_response();
+        }
+    };
+    let scope = scope.map(|Extension(scope)| scope);
+    let qualified_raw = pipeline::model_field_text(&payload);
+    let qualified = match super::request_prepare::resolve_qualified_request(&state, &mut payload, scope.as_ref()) {
+        Ok(qualified) => qualified,
+        Err(error) => {
+            pipeline::record_early_failure(&state, started_at, &qualified_raw, "", "images_generations", &source, &error);
             return error.payload_response();
         }
     };
@@ -338,7 +347,7 @@ pub async fn generations(
             ImageExecution {
                 operation: image_models::ImageOperation::Generate,
                 headers,
-                scope: scope.map(|Extension(scope)| scope),
+                scope: qualified.forward_scope.or(scope),
                 key_source: key_source.map(|Extension(source)| source),
                 source,
                 started_at,
@@ -367,10 +376,19 @@ pub async fn edits(
         pipeline::record_early_failure(&state, started_at, "", "", "images_edits", &source, &error);
         return error.payload_response();
     }
-    let payload = match super::image_input::parse(request, &state).await {
+    let mut payload = match super::image_input::parse(request, &state).await {
         Ok(payload) => payload,
         Err(error) => {
             pipeline::record_early_failure(&state, started_at, "", "", "images_edits", &source, &error);
+            return error.payload_response();
+        }
+    };
+    let scope = scope.map(|Extension(scope)| scope);
+    let qualified_raw = pipeline::model_field_text(&payload);
+    let qualified = match super::request_prepare::resolve_qualified_request(&state, &mut payload, scope.as_ref()) {
+        Ok(qualified) => qualified,
+        Err(error) => {
+            pipeline::record_early_failure(&state, started_at, &qualified_raw, "", "images_edits", &source, &error);
             return error.payload_response();
         }
     };
@@ -381,7 +399,7 @@ pub async fn edits(
             ImageExecution {
                 operation: image_models::ImageOperation::Edit,
                 headers,
-                scope: scope.map(|Extension(scope)| scope),
+                scope: qualified.forward_scope.or(scope),
                 key_source: key_source.map(|Extension(source)| source),
                 source,
                 started_at,
@@ -436,6 +454,10 @@ pub(super) async fn execute_with_telemetry(
         is_assistant,
     } = input;
     let client_model = pipeline::model_field_text(&payload);
+    // 三段限定名的解析在 `generations` / `edits` 两个对外入口完成：那里把裸名
+    // 写回 payload、并把 scope / pinned 账号放进下面这条 ImageExecution。
+    // 助手 / 工具服务内部调用走裸名（管理面，不强制三段）。
+    let pinned_account = scope.as_ref().and_then(|scope| scope.account_id().map(str::to_string)).unwrap_or_default();
     let state_copy = state.clone();
     let scope_copy = scope.clone();
     let codar = codar_parameters(&payload);
@@ -521,7 +543,8 @@ pub(super) async fn execute_with_telemetry(
         },
         telemetry: telemetry.clone(),
         allowed_providers: scope,
-        pinned_account: None,
+        // 三段限定名钉住的账号（从 scope.account_id 取；空 = 内部调用不钉）
+        pinned_account: if pinned_account.is_empty() { None } else { Some(pinned_account) },
         ignore_model_gate: false,
         proxy_override: None,
     };

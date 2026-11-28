@@ -10,6 +10,7 @@ use crate::server::core::key_scope::{self, KeyScope};
 use crate::server::core::model_meta;
 use crate::server::core::model_rules;
 use crate::server::core::models::{list_item, list_response_from, model_id, suggest_from};
+use crate::server::core::routing;
 
 use super::routing::{builtin_target, entry_id_in_manifest};
 use super::{active_manifests, aggregate_source, managed_manifests, manifest_for_provider, refresh_meta_for_provider};
@@ -79,6 +80,97 @@ fn public_builtin_items(active: &[(String, Vec<Value>)]) -> Vec<(String, Value)>
 
 pub fn models_response(store: &AccountStore, scope: Option<&KeyScope>) -> Value {
     models_response_with_active(store, scope, active_manifests(store))
+}
+
+/// `/v1/models` 专用：把目录里的每个 `(provider, 模型)` 按账号展开成
+/// `provider/账号名/model` 三段名（强制三段入口要求客户端必须点名到账号）。
+///
+/// 与 [`models_response`] 分开是刻意的：内部校验（广告存在性、压缩 / 标题路由、
+/// 助手下拉、视觉能力判定）都读裸名的 `models_response`，一行都不用改；只有对外
+/// 的 `/v1/models` 走这里，把条目换成三段名。
+///
+/// ── 展开规则 ──────────────────────────────────────────────
+///   · **逐家**展开：每家的每个对外模型名 × 该家每个可用账号 → 三段名。
+///     刻意不复用 `models_response` 的跨家去重结果 —— 本功能的起因正是
+///     「多家有同名模型时分不清谁」，目录必须把每一家的同名模型都列出来；
+///   · 账号名含 `/` 的跳过（三段语法会把中间段当账号名，含斜杠无法回拼）；
+///   · 同一 provider 内重名的账号跳过（无法唯一定位）；
+///   · 账号展示名与 id 都算合法账号段（解析侧 id 优先、名字回落，见
+///     `core::model_qualified::resolve`）；
+///   · 名称合法性 / Key 白名单按裸名判，与 `models_response` 同源。
+pub(crate) fn qualified_models_response(store: &AccountStore, scope: Option<&KeyScope>) -> Value {
+    // provider → [(账号段=展示名, 账号id)]；只收有账号的家。
+    let mut accounts_by_provider: std::collections::HashMap<String, Vec<(String, String)>> =
+        std::collections::HashMap::new();
+    for account in routing::accounts_of(&store.list_visible_accounts()) {
+        let Some(id) = routing::account_id(&account) else { continue };
+        let provider = routing::provider_of(&account).to_string();
+        let display = routing::account_name(&account, id);
+        if display.contains('/') || display.trim().is_empty() {
+            continue;
+        }
+        accounts_by_provider.entry(provider).or_default().push((display, id.to_string()));
+    }
+    // 同名账号去重（展示名相同就无法唯一定位）。
+    for entries in accounts_by_provider.values_mut() {
+        let mut seen = HashSet::new();
+        entries.retain(|(name, _)| seen.insert(name.to_ascii_lowercase()));
+    }
+
+    // 逐家构建裸名条目（保留 provider 维度，跨家同名不去重）。
+    let mut per_provider: Vec<(String, Value)> = Vec::new();
+    for (provider, manifest) in active_manifests(store) {
+        if !key_scope::allows_provider(scope, &provider) { continue; }
+        for (_, item) in public_builtin_items(&[(provider.clone(), manifest)]) {
+            per_provider.push((provider.clone(), item));
+        }
+    }
+    // 自定义提供商的清单也进来（append_models_response 同源口径）。
+    for (provider, items) in super::super::custom::catalog_providers(store) {
+        if !key_scope::allows_provider(scope, &provider) { continue; }
+        for model in items {
+            per_provider.push((provider.clone(), list_item(&model, &provider)));
+        }
+    }
+
+    let mut data: Vec<Value> = Vec::new();
+    let mut claimed = HashSet::new();
+    for (provider, item) in per_provider {
+        let model = model_id(&item);
+        if model.is_empty() || !key_scope::allows_model(scope, &model) {
+            continue;
+        }
+        let Some(accounts) = accounts_by_provider.get(&provider) else { continue };
+        for (account_name, account_id) in accounts {
+            for account_seg in [account_name.as_str(), account_id.as_str()] {
+                let qualified = format!("{provider}/{account_seg}/{model}");
+                if !claimed.insert(qualified.to_lowercase()) {
+                    continue;
+                }
+                let mut entry = item.clone();
+                if let Some(object) = entry.as_object_mut() {
+                    object.insert("id".to_string(), Value::String(qualified));
+                    object.insert("name".to_string(), Value::String(format!(
+                        "{} · {} · {}",
+                        model,
+                        super::super::label_of(&provider),
+                        account_name,
+                    )));
+                    object.insert("accountId".to_string(), Value::String(account_id.clone()));
+                    object.insert("accountName".to_string(), Value::String(account_name.clone()));
+                }
+                data.push(entry);
+            }
+        }
+    }
+    let count = data.len();
+    let (source, refreshed_at) = aggregate_source(&active_manifests(store));
+    let mut response = list_response_from(data, source, refreshed_at);
+    if let Some(meta) = response.get_mut("meta").and_then(Value::as_object_mut) {
+        meta.insert("qualified".to_string(), Value::Bool(true));
+        meta.insert("qualifiedCount".to_string(), Value::from(count));
+    }
+    response
 }
 
 pub(super) fn models_response_with_active(

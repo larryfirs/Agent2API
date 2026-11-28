@@ -30,6 +30,7 @@ export function apiReferenceSections(origin: string): ApiSection[] {
         t('OpenAI SDK 的 base_url 填「接口地址」章节中以 /v1 结尾的 Base URL，不要填完整的 /chat/completions。Anthropic 官方 SDK 与 Claude Code 的 ANTHROPIC_BASE_URL 填网关根地址，不带 /v1；它们会自行追加 /v1/messages。其他客户端是否自动追加 /v1，以其地址栏说明为准。'),
         t('地址速查与请求示例使用当前网关地址。从其他设备访问时，127.0.0.1 指向那台设备自身，必须换成实际可达的网关地址。'),
         t('请求示例适用于 Bash / Git Bash。YOUR_GATEWAY_KEY、CHAT_MODEL_ID、IMAGE_MODEL_ID 和图片占位地址都需要替换；返回示例仅展示结构，能力位、Token 数量和时间戳不是当前网关的实测值。'),
+        t('model 字段必须使用三段限定名「提供商/账号名/模型」，例如 zcode-magpie/我的账号/GLM-5.4 —— 这样每次调用都能确定由哪家提供商的哪个账号承载哪个模型。不带 Key、不传 model 或写成裸模型名都会被拒绝；可用名字从 GET /v1/models 的 data[].id 直接复制。'),
       ],
       fields: [
         { name: 'Authorization', type: 'HTTP header', description: t('推荐使用 Authorization: Bearer YOUR_GATEWAY_KEY；Key 来自「网关 Key」页，并且必须处于启用状态。') },
@@ -40,7 +41,8 @@ export function apiReferenceSections(origin: string): ApiSection[] {
       points: [
         t('模型调用始终需要启用且可用的网关 API Key，即使只在本机使用也不能免鉴权。管理员登录会话只用于管理面板，不能代替模型调用的 Key。'),
         t('GET /health、GET /v1/models 和网关临时图片下载不强制检查 Key。模型清单可在配 Key 前读取，但这不能证明 Key 正确；应以携带该 Key 的实际业务请求为准。'),
-        t('每把 Key 的可用模型、可用提供商限制同样适用于生图和编辑图。模型名称使用 /v1/models 中的 id 或已配置的映射名，不要直接使用展示名称。'),
+        t('每把 Key 的可用模型、可用提供商限制同样适用于生图和编辑图。三段限定名中的「模型」段使用 /v1/models 中带 provider/账号名 前缀的完整 id，不要直接使用展示名称或裸模型名。'),
+        t('账号名可改、也可能重名；若提示账号名不存在或重名，到「账号」页核对备注名。也可用账号 ID 代替账号名（第二段写 ID），ID 稳定不变，适合写进脚本。'),
       ],
       examples: [example(t('SDK 示例使用的环境变量'), code.setup), example(t('读取获准使用的模型'), code.models)],
     },
@@ -48,12 +50,13 @@ export function apiReferenceSections(origin: string): ApiSection[] {
       id: 'models', title: t('模型发现与健康检查'), path: 'GET /v1/models · GET /health',
       description: t('通过能力字段选择正确模型；健康检查只说明网关可访问。'),
       paragraphs: [
-        t('模型清单反映当前账号、模型启停与映射配置。不带 Key 时可读取公开清单；携带 Key 时必须有效，返回内容按该 Key 的授权范围过滤，无效 Key 返回 401。'),
+        t('模型清单反映当前账号、模型启停与映射配置。data[].id 是「提供商/账号名/模型」三段限定名，每个 (提供商, 账号, 模型) 组合单独一条；同一模型若多家或多账号提供，会各出现一条，请按 owned_by 与 accountName 区分。同一个账号还提供账号 ID 版的 id（第二段为稳定 ID），账号改名后脚本用 ID 版不受影响。'),
+        t('不带 Key 时可读取公开清单；携带 Key 时必须有效，返回内容按该 Key 的授权范围过滤，无效 Key 返回 401。'),
         t('不携带 Anthropic 相关头时，模型接口返回 OpenAI 风格的 object=list、data 数组和 meta 摘要；携带 anthropic-version 或 x-api-key 时，返回 data、has_more、first_id、last_id，并保留能力扩展字段。'),
         t('GET /health 返回 status=ok 或 degraded。公网安全模式只返回简化探活信息；HTTP 200 或 status=ok 不代表所有提供商在线、账号有额度或图片模型可调用。'),
       ],
       fields: [
-        { name: 'data[].id', type: 'string', description: t('业务请求的 model 值。owned_by 表示目录条目的归属，不保证每次请求都由该提供商承载；同名模型与映射可能有多个路由。') },
+        { name: 'data[].id', type: 'string', description: t('业务请求的 model 值，形如 提供商/账号名/模型。owned_by 表示归属提供商，accountId / accountName 是该条目的账号；请求会钉住这三段，不再运行时改路由。') },
         { name: 'kind', type: 'chat | image', description: t('chat 用于三种对话入口；image 用于 /v1/images/generations 和 /v1/images/edits。不要把图片模型提交给对话入口。') },
         { name: 'supports_images', type: 'boolean', description: t('表示支持图片输入，不等于支持生成图片。对话模型可用于看图；编辑模型也可能声明此字段。') },
         { name: 'supports_image_generation', type: 'boolean', description: t('表示目录条目属于生图模型。调用还需要当前插件已接入生成能力，且存在获准使用的可用账号。') },
@@ -69,7 +72,7 @@ export function apiReferenceSections(origin: string): ApiSection[] {
       description: t('通用对话入口，适合大多数 OpenAI 兼容客户端。'),
       paragraphs: [t('非流式响应读取 choices[].message；流式响应读取 choices[].delta。每次请求由客户端携带 messages 历史，网关不会根据上一条响应 id 自动恢复对话。')],
       fields: [
-        { name: 'model', type: 'string', description: t('推荐显式指定当前目录中的对话模型 id。省略时尝试网关默认模型；默认选择也受该 Key 的授权范围限制。') },
+        { name: 'model', type: 'string', description: t('必填，三段限定名「提供商/账号名/模型」，从 GET /v1/models 的 data[].id 复制。裸名、省略或不合法会返回 400，不会尝试网关默认模型。') },
         { name: 'messages', type: 'array', description: t('必填。包含 role 与 content；常见角色为 system、user、assistant，工具结果使用 tool。文本可直接使用字符串，多模态使用内容块数组。') },
         { name: 'stream', type: 'boolean', description: t('默认 false，返回完整 JSON；true 返回 text/event-stream。curl 查看流式输出时添加 -N，客户端应按完整 SSE 事件解析而不是按网络分块解析。') },
         { name: 'stream_options.include_usage', type: 'boolean', description: t('流式用量可请求 include_usage=true；最终是否返回用量取决于上游，不应假设每个增量都有 usage。') },
@@ -100,7 +103,7 @@ export function apiReferenceSections(origin: string): ApiSection[] {
       id: 'responses', title: 'OpenAI Responses', path: 'POST /v1/responses',
       description: t('兼容 Responses 请求与事件格式，适合 Codex 等客户端；不是服务端会话存储。'),
       fields: [
-        { name: 'model', type: 'string', description: t('使用与 Chat 相同的对话模型 id 和 Key 授权规则。') },
+        { name: 'model', type: 'string', description: t('必填，使用与 Chat 相同的三段限定名（提供商/账号名/模型）和 Key 授权规则。') },
         { name: 'input', type: 'string | array', description: t('单轮可以是字符串；多轮使用消息与工具项数组，客户端应携带必要历史。文本块使用 input_text，图片块使用 input_image。') },
         { name: 'instructions', type: 'string', description: t('系统说明，对应 Chat 的 system 消息；需要时每次请求重新携带。') },
         { name: 'max_output_tokens / stream', type: 'integer / boolean', description: t('分别控制输出上限与是否流式。stream 默认 false；true 返回 Responses 命名事件。') },
@@ -119,7 +122,7 @@ export function apiReferenceSections(origin: string): ApiSection[] {
       id: 'messages', title: 'Anthropic Messages', path: 'POST /v1/messages · POST /v1/messages/count_tokens',
       description: t('兼容 Anthropic 消息块与 SSE 事件，支持本地 Token 预算估算。'),
       fields: [
-        { name: 'model', type: 'string', description: t('仍从当前网关目录选择对话模型，不要求模型名称一定以 claude 开头。具体能力以实际承载模型为准。') },
+        { name: 'model', type: 'string', description: t('必填，三段限定名「提供商/账号名/模型」，从当前网关目录复制；不要求模型名以 claude 开头。具体能力以实际承载模型为准。') },
         { name: 'messages', type: 'array', description: t('必填。使用 user / assistant 角色；content 可为字符串或 text、image、tool_use、tool_result 等内容块。') },
         { name: 'system', type: 'string | array', description: t('系统说明是顶层字段，不要放进 messages 的 system 角色；支持文本或 text 块数组。') },
         { name: 'max_tokens', type: 'integer', description: t('Anthropic 标准要求显式填写正整数。网关对缺失或无效值补 8192，但上游模型的实际预算仍可能更低。') },
@@ -145,7 +148,7 @@ export function apiReferenceSections(origin: string): ApiSection[] {
         t('本页只说明实际提供的接口，不等于完整复刻 OpenAI / Anthropic 服务。未列出的 Files、Batch、图片 variations、服务端会话存储等端点不要假定可用。'),
       ],
       fields: [
-        { name: '400', type: 'HTTP status', description: t('请求参数、模型能力或协议形态不支持。图片相关 code 可能为 invalid_image_input、image_generation_not_supported 或 image_editing_not_supported；修改请求后再发。') },
+        { name: '400', type: 'HTTP status', description: t('请求参数、模型能力或协议形态不支持。model 不是三段限定名（裸名/未传/段数不对）返回 code=invalid_model；账号名在该提供商下不存在（404）或重名、提供商不存在也会拒绝。图片相关 code 可能为 invalid_image_input、image_generation_not_supported 或 image_editing_not_supported。') },
         { name: '401', type: 'HTTP status', description: t('Key 缺失、无效、停用，或上游认证失败。网关未收到 Key 时返回 model_api_key_required，无效 Key 返回 invalid_api_key；请检查请求头与「网关 Key」页。') },
         { name: '404', type: 'HTTP status', description: t('模型不存在、已关闭或不在 Key 授权范围，常附 model_not_found；也可能是路径错误，或临时图片下载链接已过期。') },
         { name: '408 / 413', type: 'HTTP status', description: t('分别可能表示请求中断或请求过大。参考图过大时需缩小图片或减少数量，原样重试不会解决；中断的图片任务可能已经消耗额度。') },

@@ -104,6 +104,28 @@ impl KeyScope {
         Some(scope)
     }
 
+    /// 三段限定名专用：钉住这一家 + 这一个账号。
+    ///
+    /// 由入口解析出的 `(provider, account_id)` 构造，**保留命中 Key 的身份与
+    /// 用量限额**（与 `for_test_provider` 不同 —— 那是管理面测试、另起一份
+    /// 无 Key 的 scope；这里是真实的 `/v1` 调用，额度仍算在那把 Key 上）。
+    /// `require_account` 一并置位：账号已删除 / 被禁用时不许回落到别的账号。
+    pub fn from_qualified(base: Option<&KeyScope>, provider: &str, account_id: &str) -> Option<Self> {
+        let mut scope = base.cloned().unwrap_or_default();
+        if !scope.allows_provider(provider) {
+            return None;
+        }
+        scope.allowed_providers = std::iter::once(normalize_one(provider)).collect();
+        scope.require_account = true;
+        scope.account_id = Some(account_id.to_string());
+        Some(scope)
+    }
+
+    /// 给定 provider 是否在这把 Key 的允许范围内（供入口给出准确错误）。
+    pub fn provider_allowed(base: Option<&KeyScope>, provider: &str) -> bool {
+        base.map_or(true, |scope| scope.allows_provider(provider))
+    }
+
     pub fn restrict_image_target(&self, provider: &str, account: &str) -> Option<Self> {
         if provider.trim().is_empty() || !self.allows_provider(provider) {
             return None;

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use crate::server::config::{compact_routes, title_routes};
-use crate::server::core::{blocking, compact_routing, title_routing};
+use crate::server::core::{blocking, compact_routing, model_qualified, title_routing};
 use crate::server::core::key_scope::KeyScope;
 use crate::server::errors::GatewayError;
 use crate::server::request_stats::{RequestSource, RequestStats};
@@ -22,6 +22,64 @@ impl SpecialRoute {
     pub(super) fn compact(client: Option<&'static str>) -> Self { Self { compact: client, title: None } }
     pub(super) fn title(client: Option<&'static str>) -> Self { Self { compact: None, title: client } }
     fn any(self) -> bool { self.compact.is_some() || self.title.is_some() }
+}
+
+/// 三段限定名的解析结果：裸模型名 + 钉住转发用的 scope / 账号。
+pub(super) struct QualifiedRequest {
+    /// 客户端原始的三段名（记账的「下游模型」用它）。
+    pub client_model: String,
+    /// 转发层用的受限 scope（provider + account），模型白名单仍归 resolve_model。
+    pub forward_scope: Option<KeyScope>,
+    /// 钉住的账号 id。
+    pub pinned_account: String,
+}
+
+/// 强制三段门禁：`model` 必须是 `provider/账号名/model`，否则拒绝。
+///
+/// 解开后把裸模型名写回 `payload.model`，后续 `resolve_model` / 冷却键 /
+/// 统计 / 压缩路由看到的都还是原来的裸名形态。返回的 `forward_scope` /
+/// `pinned_account` 由入口传给 `ForwardRequest`。
+pub(super) fn resolve_qualified_request(
+    state: &ServerState,
+    payload: &mut Value,
+    scope: Option<&KeyScope>,
+) -> Result<QualifiedRequest, GatewayError> {
+    let raw = payload
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    // 测试专用旁路：native_gateway_tests 用裸名验证多候选 / 故障转移语义。
+    if !model_qualified::enforcement_enabled() {
+        return Ok(QualifiedRequest {
+            client_model: raw,
+            forward_scope: scope.cloned(),
+            pinned_account: String::new(),
+        });
+    }
+    if raw.is_empty() {
+        return Err(model_qualified::format_error());
+    }
+    let qualified = model_qualified::resolve(&raw, state.store())?;
+    if !KeyScope::provider_allowed(scope, &qualified.provider) {
+        return Err(GatewayError::with_status(
+            403,
+            format!(
+                "提供商「{}」不在这把网关 Key 的可用提供商列表里",
+                qualified.provider
+            ),
+        ));
+    }
+    let forward_scope = KeyScope::from_qualified(scope, &qualified.provider, &qualified.account_id);
+    if let Some(object) = payload.as_object_mut() {
+        object.insert("model".into(), Value::String(qualified.model.clone()));
+    }
+    Ok(QualifiedRequest {
+        client_model: raw,
+        forward_scope,
+        pinned_account: qualified.account_id,
+    })
 }
 
 pub(super) async fn resolve_model(

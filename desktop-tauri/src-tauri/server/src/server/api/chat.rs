@@ -128,7 +128,18 @@ pub async fn chat_completions(
     //    与另外两条协议入口逐条同源）。下游原始请求名在改写前取一次：
     //    请求日志的「下游模型」显示的是客户端发来的名字，不是解析后的。
     //    第三参是这把 Key 的可用模型白名单（None = 不限制）
-    let client_model = model_field_text(&payload);
+    // 三段限定名门禁：`provider/账号名/model`。解开后把裸名写回 payload，
+    // 后面 resolve_client_model / 冷却键 / 统计看到的仍是裸名。
+    // 强制三段：不传或不是三段一律 400（见 model_qualified::format_error）。
+    let client_model_raw = model_field_text(&payload);
+    let qualified = match super::request_prepare::resolve_qualified_request(&state, &mut payload, scope.as_ref()) {
+        Ok(qualified) => qualified,
+        Err(error) => {
+            record_early_failure(&state, started_at, &client_model_raw, "", "chat_completions", &request_source, &error);
+            return error.payload_response();
+        }
+    };
+    let client_model = qualified.client_model;
     // 下游等级与下游模型名同一时机采集（payload 被就地改写前；改写只动 model，
     // 两边前后一致，见 client_reasoning_of 的说明）
     let client_reasoning = pipeline::client_reasoning_of(&payload);
@@ -214,7 +225,7 @@ pub async fn chat_completions(
         stream,
         client_headers: headers.clone(),
         telemetry: telemetry.clone(),
-        allowed_providers: scope.clone(),
+        allowed_providers: qualified.forward_scope.clone(),
         max_rounds,
     });
     let outcome = state
@@ -225,11 +236,10 @@ pub async fn chat_completions(
             dedupe_key,
             client_headers: headers,
             telemetry: telemetry.clone(),
-            // 提供商白名单进转发层（选路时按承载家过滤）；模型白名单已经在
-            // `resolve_model` 里判过（见那里的说明，两者分工不同）
-            allowed_providers: scope,
-            // 转发主链路不钉账号：谁承载由全局优先级队列决定
-            pinned_account: None,
+            // 三段限定名：只放这一家、这一个账号进转发层（见 resolve_qualified_request）
+            allowed_providers: qualified.forward_scope,
+            // 钉住入口解析出的账号；空串（测试旁路）= 不钉，走全局队列
+            pinned_account: if qualified.pinned_account.is_empty() { None } else { Some(qualified.pinned_account) },
             // 关闭的模型对生产请求保持「模型已在网关中关闭」（`ignore_model_gate`
             // 是模型测试的直达跳，见 `ForwardRequest` 的说明）
             ignore_model_gate: false,
@@ -384,7 +394,9 @@ pub async fn list_models(State(state): State<ServerState>, headers: HeaderMap) -
             Err(error) => return error.payload_response(),
         }
     } else { None };
-    let body = crate::server::core::providers::catalog::models_response(state.store(), scope.as_ref());
+    // 对外目录只广告三段限定名（provider/账号名/model），确保客户端点名的模型
+    // 一定能确定到哪家哪个账号。内部校验（广告存在性等）仍走裸名口径。
+    let body = crate::server::core::providers::catalog::qualified_models_response(state.store(), scope.as_ref());
     // 异步刷新模型目录，不阻塞响应（对照 Node 的 `void refreshModelCatalog()`）
     spawn_catalog_refresh(&state);
     // Anthropic 客户端（Claude Code / Claude Desktop）走同一路径，但它们

@@ -141,6 +141,8 @@ struct Harness {
 impl Harness {
     fn new() -> Self {
         logging::process_started_at();
+        // 本套回归测试验证旧的多候选 / 故障转移语义，用裸名；关掉强制三段门禁。
+        core::model_qualified::set_enforcement(false);
         let home = crate::paths::config_dir();
         let directory = tempfile::tempdir().unwrap();
         let db = Db::open(&directory.path().join("agent2api.db")).unwrap();
@@ -310,6 +312,52 @@ fn native_gateway_regression_matrix() {
     });
 }
 
+/// 三段限定名门禁：强制开启后，三段名钉住指定 provider / 账号成功转发，
+/// 裸名被 400 拒绝。用隔离进程跑（全局 ENFORCE 开关）。
+#[test]
+fn qualified_model_pins_provider_and_account() {
+    crate::test_support::isolated(concat!(module_path!(), "::qualified_model_pins_provider_and_account"), || {
+        crate::test_support::runtime().block_on(async {
+            let h = Harness::new();
+            // Harness::new() 会关掉门禁；本测试要验三段，这里重新打开。
+            core::model_qualified::set_enforcement(true);
+            let mock = Mock::new().await;
+            // provider() 用 provider id 当账号备注名，于是三段名的账号段就是它自己。
+            let provider = "custom-qualified";
+            h.provider(
+                provider,
+                "chat_completions",
+                &mock,
+                json!([{"id": "q-model", "enabled": true}]),
+                json!([]),
+            );
+            h.key("q-key", &[provider], &[]);
+            let chat = json!({"model":"q-model","stream":false,"messages":[{"role":"user","content":"hi"}]});
+
+            // 裸名 → 400（三段门禁）
+            let (bare_status, _, _) = h.call("/v1/chat/completions", "q-key", chat.clone()).await;
+            assert_eq!(bare_status, StatusCode::BAD_REQUEST, "强制三段后裸名必须被拒");
+
+            // 三段名（provider/账号名/model）→ 200，且请求落到该 provider。
+            let qualified = format!("{provider}/{provider}/q-model");
+            let mut qbody = chat.clone();
+            qbody["model"] = json!(qualified);
+            let sse = format!(
+                "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                json!({"id":"q","object":"chat.completion.chunk","model":"q-model","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":null}]}),
+                json!({"id":"q","object":"chat.completion.chunk","model":"q-model","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}),
+            );
+            mock.push(Reply::sse(sse));
+            let (status, _, bytes) = h.call("/v1/chat/completions", "q-key", qbody).await;
+            assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&bytes));
+            assert_eq!(mock.count(), 1, "三段名应当只打一次指定 provider");
+            assert_eq!(mock.last().body["model"], "q-model", "上游应收到裸模型名");
+
+            core::model_qualified::set_enforcement(false);
+        });
+    });
+}
+
 async fn request_json(
     router: &axum::Router,
     method: &str,
@@ -359,6 +407,8 @@ fn full_lifecycle_bootstrap_maintenance_and_panel_smoke() {
             "::full_lifecycle_bootstrap_maintenance_and_panel_smoke"
         ),
         || {
+            // 冒烟测试用裸名 gpt-4o 验证端到端转发，关掉强制三段门禁。
+            core::model_qualified::set_enforcement(false);
             crate::test_support::runtime().block_on(async {
                 let config_dir = config::config_dir();
                 let db_path = config_dir.join(db::FILE_NAME);

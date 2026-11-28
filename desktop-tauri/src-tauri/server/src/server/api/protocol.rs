@@ -27,7 +27,7 @@ use crate::server::ServerState;
 
 use super::disconnect_guard::DisconnectGuard;
 use super::pipeline::{
-    self, error_response, json_response, record_early_failure, sse_response, RecordContext,
+    self, error_response, json_response, model_field_text, record_early_failure, sse_response, RecordContext,
 };
 
 /// 把请求体解析成 JSON 对象（失败给 400 + 记账）。
@@ -71,6 +71,7 @@ async fn forward_chat(
     stream: bool,
     dedupe_key: String,
     scope: Option<KeyScope>,
+    pinned_account: String,
     telemetry: Arc<RequestTelemetry>,
 ) -> Result<ForwardOutcome, GatewayError> {
     // 自动续写的上下文（开关 `autoContinue` **默认关**，关着时不做任何 clone）。
@@ -95,9 +96,10 @@ async fn forward_chat(
             dedupe_key,
             client_headers: client_headers.clone(),
             telemetry: telemetry.clone(),
+            // 三段限定名：只放这一家、这一个账号进转发层
             allowed_providers: scope,
-            // 两个协议入口都不是模型测试：不钉账号，走全局优先级队列
-            pinned_account: None,
+            // 钉住入口解析出的账号；空串（测试旁路）= 不钉
+            pinned_account: if pinned_account.is_empty() { None } else { Some(pinned_account) },
             // 关闭的模型对生产请求保持「模型已在网关中关闭」（`ignore_model_gate`
             // 是模型测试的直达跳，见 `ForwardRequest` 的说明）
             ignore_model_gate: false,
@@ -144,9 +146,19 @@ pub async fn responses_endpoint(
     let reasoning_collapse = source.behavior_client == crate::server::core::client::CLIENT_CODEX
         && config::third_party_reasoning_collapse();
     let path = "/v1/responses";
-    let raw = match parse_object(&state, started_at, path, "responses", &body, &source) {
+    let mut raw = match parse_object(&state, started_at, path, "responses", &body, &source) {
         Ok(value) => value,
         Err(response) => return response,
+    };
+    // 三段限定名门禁：解开后把裸名写回 raw，协议翻译后的 native / chat 体
+    // 都只带裸名。强制三段：不传或不是三段一律 400。
+    let qualified_raw = model_field_text(&raw);
+    let qualified = match super::request_prepare::resolve_qualified_request(&state, &mut raw, scope.as_ref()) {
+        Ok(qualified) => qualified,
+        Err(error) => {
+            record_early_failure(&state, started_at, &qualified_raw, "", "responses", &source, &error);
+            return error.payload_response();
+        }
     };
     // 协议翻译前识别，保留原始文本块边界。
     let compact_client = compact_routing::client_for_request(&source.behavior_client, &raw, RequestFormat::Responses);
@@ -214,7 +226,7 @@ pub async fn responses_endpoint(
     // telemetry 在这里创建（不再由 forward_chat 代建）：进行中行要在
     // 转发开始前插入，见下方 record_started。
     let telemetry = Arc::new(RequestTelemetry::with_model_key(key_source.map(|Extension(source)| source)));
-    let client_model = pipeline::model_field_text(&raw);
+    let client_model = qualified.client_model.clone();
     telemetry.capture_prompt_request(&source, &client_model);
     // 「进行中」行（与 /v1/chat/completions 同一处时点：模型解析成功、
     // 转发开始前；生命周期见 `RequestStats::record_started`）
@@ -252,6 +264,7 @@ pub async fn responses_endpoint(
         stream,
         dedupe_key,
         scope,
+        qualified.pinned_account.clone(),
         telemetry.clone(),
     )
     .await;
@@ -260,7 +273,7 @@ pub async fn responses_endpoint(
         telemetry,
         started_at,
         model: requested_model.clone(),
-        // 下游原始名取自客户端原始请求体（转换前的 model 字段）
+        // 下游原始名取自客户端原始请求体（三段限定名）
         client_model,
         client_reasoning,
         client_protocol: "responses".to_string(),
@@ -380,9 +393,18 @@ pub async fn messages_endpoint(
     // 请求来源客户端（UA 识别，见 `core::client`）：早失败路径与收尾记账共用
     let source = pipeline::request_source(&headers, key_identity);
     let path = "/v1/messages";
-    let raw = match parse_object(&state, started_at, path, "anthropic", &body, &source) {
+    let mut raw = match parse_object(&state, started_at, path, "anthropic", &body, &source) {
         Ok(value) => value,
         Err(response) => return response,
+    };
+    // 三段限定名门禁：解开后把裸名写回 raw，native / chat 体都只带裸名。
+    let qualified_raw = model_field_text(&raw);
+    let qualified = match super::request_prepare::resolve_qualified_request(&state, &mut raw, scope.as_ref()) {
+        Ok(qualified) => qualified,
+        Err(error) => {
+            record_early_failure(&state, started_at, &qualified_raw, "", "anthropic", &source, &error);
+            return anthropic_error_response(&error);
+        }
     };
     let stream = raw.get("stream").and_then(Value::as_bool).unwrap_or(false);
 
@@ -433,7 +455,7 @@ pub async fn messages_endpoint(
     // telemetry 在这里创建（与 responses_endpoint 同理：进行中行要在
     // 转发开始前插入）
     let telemetry = Arc::new(RequestTelemetry::with_model_key(key_source.map(|Extension(source)| source)));
-    let client_model = pipeline::model_field_text(&raw);
+    let client_model = qualified.client_model.clone();
     telemetry.capture_prompt_request(&source, &client_model);
     // 流式 `message_start` 的输入锚点：上游 usage 要等流末尾那帧才到，先按
     // 请求体估算一个（口径同 `/v1/messages/count_tokens`，见 issue #437）。
@@ -475,6 +497,7 @@ pub async fn messages_endpoint(
         stream,
         dedupe_key,
         scope,
+        qualified.pinned_account.clone(),
         telemetry.clone(),
     )
     .await;
@@ -483,7 +506,7 @@ pub async fn messages_endpoint(
         telemetry,
         started_at,
         model: requested_model.clone(),
-        // 下游原始名取自客户端原始请求体（转换前的 model 字段）
+        // 下游原始名取自客户端原始请求体（三段限定名）
         client_model,
         client_reasoning,
         client_protocol: "anthropic".to_string(),

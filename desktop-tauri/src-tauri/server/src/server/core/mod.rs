@@ -109,6 +109,8 @@ pub mod local_direct;
 pub mod login;
 pub mod maintenance;
 pub mod model_meta;
+/// 三段限定模型名 `provider/账号名/model` 的入口解析（强制三段）。
+pub mod model_qualified;
 pub mod model_pricing;
 pub mod model_rules;
 pub mod models;

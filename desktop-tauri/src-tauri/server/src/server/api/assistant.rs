@@ -54,8 +54,8 @@ use crate::server::ServerState;
 use super::disconnect_guard::DisconnectGuard;
 use super::pipeline::{self, json_response, RecordContext, RecordingStream, sse_response};
 
-/// 对外模型名的长度上限（与 `model_test` 的 `text_field` 上限同一量级）
-const MAX_MODEL_CHARS: usize = 128;
+/// 模型名长度上限：三段限定名 `provider/账号名/model` 比裸名长，放宽到 256。
+const MAX_MODEL_CHARS: usize = 256;
 /// 单次对话里 messages 的条数上限。
 ///
 /// 不是防用户，是防「前端 bug 把上下文堆到几千条」把网关的内存与上游的
@@ -282,6 +282,19 @@ pub async fn chat(State(state): State<ServerState>, headers: HeaderMap, body: By
         upstream["reasoning_effort"] = Value::String(level.to_string());
     }
 
+    // 三段限定名门禁：助手下拉（/api/model-access/models）现在给的是
+    // `provider/账号名/model`，解开后把裸名写回 upstream、钉住这家与这个账号。
+    let model_display = model.clone();
+    let qualified = match super::request_prepare::resolve_qualified_request(&state, &mut upstream, access.scope.as_ref()) {
+        Ok(qualified) => qualified,
+        Err(error) => {
+            pipeline::record_early_failure(&state, logging::now_ms(), &model_display, reasoning.as_deref().unwrap_or(""), "chat_completions", &access.source, &error);
+            return chat_error(error);
+        }
+    };
+    let forward_scope = qualified.forward_scope;
+    let pinned_account = qualified.pinned_account;
+
     // 模型路由：对外名 → 上游名（默认值 / 映射别名 / 目录校验与 /v1/* 同源）
     let started_at = logging::now_ms();
     let requested_model = match super::request_prepare::resolve_model(&state, &mut upstream, access.scope.as_ref()).await {
@@ -334,10 +347,10 @@ pub async fn chat(State(state): State<ServerState>, headers: HeaderMap, body: By
             // 空头：助手不是某个客户端发来的，也不该把面板的管理头透传给上游
             client_headers: HeaderMap::new(),
             telemetry: telemetry.clone(),
-            // **不钉提供商**：对话模型是对外名，路由语义与 /v1/chat/completions
-            // 完全一致 —— 同名在多家时按账号优先级主备，失败自动落下一家
-            allowed_providers: access.scope.clone(),
-            pinned_account: None,
+            // 三段限定名钉住的提供商（同 /v1 入口）
+            allowed_providers: forward_scope,
+            // 钉住用户选中的账号
+            pinned_account: if pinned_account.is_empty() { None } else { Some(pinned_account) },
             // 尊重模型启停：助手用的是「已启用的模型」，用户关掉的模型不该
             // 因为助手而继续消耗额度（与生产请求同一道门禁）
             ignore_model_gate: false,

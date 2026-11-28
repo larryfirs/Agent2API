@@ -88,7 +88,10 @@ pub async fn models(
 ) -> axum::response::Response {
     match authenticate(&headers, "") {
         Ok(access) => crate::server::http::ok_json(
-            crate::server::core::providers::catalog::models_response(state.store(), access.scope.as_ref()),
+            // 助手下拉专用：返回三段限定名（provider/账号名/model），让助手
+            // 每次对话都能钉住到具体账号。其它管理面（压缩/标题/账号页）
+            // 走 session_models 的裸名口径，互不干扰。
+            crate::server::core::providers::catalog::qualified_models_response(state.store(), access.scope.as_ref()),
         ),
         Err(error) => error.payload_response(),
     }

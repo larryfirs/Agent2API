@@ -31,6 +31,8 @@ pub use view::{
 /// 「这条映射在管理页上还有没有模型行可挂」——删除自映射时的放行判据（见函数说明）。
 /// 只服务写侧一个调用点，不进对外的 `pub use`。
 pub(crate) use view::host_row_exists;
+/// `/v1/models` 专用：按账号展开成三段限定名（内部校验仍用裸名的 models_response）。
+pub(crate) use view::qualified_models_response;
 
 pub(crate) fn upstream_manifests() -> Vec<(String, Vec<Value>)> {
     all_provider_ids().into_iter().map(|provider| {
